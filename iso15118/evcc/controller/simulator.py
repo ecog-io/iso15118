@@ -6,6 +6,7 @@ EVControllerInterface.
 
 import logging
 import random
+import time
 from typing import List, Optional, Tuple, Union
 
 from iso15118.evcc import EVCCConfig
@@ -63,6 +64,7 @@ from iso15118.shared.messages.iso15118_2.datatypes import (
     ProfileEntryDetails,
     SAScheduleTuple,
 )
+from iso15118.shared.messages.iso15118_2.timeouts import Timeouts
 from iso15118.shared.messages.iso15118_20.ac import (
     ACChargeParameterDiscoveryReqParams,
     BPTACChargeParameterDiscoveryReqParams,
@@ -112,6 +114,14 @@ from iso15118.shared.network import get_nic_mac_address
 
 logger = logging.getLogger(__name__)
 
+# The EVSE output voltage must be within 20 V of the EV battery voltage before
+# the EV closes its contactors (IEC 61851-23).
+PRECHARGE_VOLTAGE_TOLERANCE = 20
+# Give up on the EVSE in time: the shortest EVCC precharge timeout is 7 s
+# (ISO 15118-2 and DIN SPEC 70121; ISO 15118-20 allows 10 s). The clock starts
+# on the first call, before the state's own timer, so this one fires first.
+PRECHARGE_TIME_LIMIT = Timeouts.V2G_EVCC_PRE_CHARGE_TIMEOUT.value
+
 
 class SimEVController(EVControllerInterface):
     """
@@ -123,7 +133,8 @@ class SimEVController(EVControllerInterface):
         self.charging_loop_cycles: int = max(evcc_config.charge_loop_cycle, 1)
         self.charge_loop_delay_time: int = min(evcc_config.charge_loop_delay_time, 50)
         self.increment = (1 / self.charging_loop_cycles) * 100
-        self.precharge_loop_cycles: int = 0
+        self._precharge_start: float = 0
+        self._precharge_last_call: Optional[float] = None
         self.welding_detection_cycles: int = 0
         self._charging_is_completed = False
         self._soc = 10
@@ -566,14 +577,26 @@ class SimEVController(EVControllerInterface):
     async def is_precharged(
         self, present_voltage_evse: Union[PVEVSEPresentVoltage, RationalNumber]
     ) -> bool:
+        now = time.monotonic()
+        # A gap longer than one PreChargeReq timeout means a new precharge.
         if (
-            self.precharge_loop_cycles == 5
-            or present_voltage_evse.get_decimal_value()
-            == (await self.get_present_voltage()).get_decimal_value()
+            self._precharge_last_call is None
+            or now - self._precharge_last_call > Timeouts.PRE_CHARGE_REQ
         ):
+            self._precharge_start = now
+        self._precharge_last_call = now
+
+        evse_voltage = present_voltage_evse.get_decimal_value()
+        ev_voltage = (await self.get_present_voltage()).get_decimal_value()
+        if abs(evse_voltage - ev_voltage) < PRECHARGE_VOLTAGE_TOLERANCE:
             logger.info("Precharge complete.")
             return True
-        self.precharge_loop_cycles += 1
+        if now - self._precharge_start >= PRECHARGE_TIME_LIMIT:
+            logger.warning(
+                f"Precharge not complete after {PRECHARGE_TIME_LIMIT} s "
+                f"(EVSE {evse_voltage} V, EV {ev_voltage} V), going on anyway"
+            )
+            return True
         return False
 
     async def get_dc_ev_power_delivery_parameter_dinspec(
@@ -727,11 +750,12 @@ class SimEVController(EVControllerInterface):
 
     async def get_present_voltage(self) -> RationalNumber:
         """Overrides EVControllerInterface.get_present_voltage()."""
-        return RationalNumber(exponent=3, value=20)
+        # 500 V, the DIN SPEC 70121 and ISO 15118-2 dc_target_voltage above
+        return RationalNumber(exponent=1, value=50)
 
     async def get_target_voltage(self) -> RationalNumber:
         """Overrides EVControllerInterface.get_target_voltage()."""
-        return RationalNumber(exponent=3, value=20)
+        return RationalNumber(exponent=1, value=50)
 
     async def enable_charging(self, enabled: bool) -> None:
         """Overrides EVControllerInterface.enable_charging()."""
