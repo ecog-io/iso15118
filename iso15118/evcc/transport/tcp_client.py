@@ -12,7 +12,7 @@ SLEEP = 10
 
 class TCPClient(asyncio.Protocol):
     # pylint: disable=too-many-instance-attributes
-    def __init__(self, session_handler_queue, port, is_tls):
+    def __init__(self, session_handler_queue, port, is_tls, iso20=False):
         self._closed = False
         self.reader = None
         self.writer = None
@@ -22,7 +22,7 @@ class TCPClient(asyncio.Protocol):
         self._last_message_sent = None
         self.ssl_context = None
         if is_tls:
-            self.ssl_context = get_ssl_context(False)
+            self.ssl_context = get_ssl_context(False, iso20)
 
     @staticmethod
     async def create(
@@ -31,11 +31,12 @@ class TCPClient(asyncio.Protocol):
         session_handler_queue: asyncio.Queue,
         is_tls: bool,
         iface: str,
+        iso20: bool = False,
     ) -> "TCPClient":
         """
         TCPClient setup
         """
-        self = TCPClient(session_handler_queue, port, is_tls)
+        self = TCPClient(session_handler_queue, port, is_tls, iso20)
 
         # When using IPv6 addresses, the interface must be specified in the
         # host IP string or we need to connect using the full socket address,

@@ -21,13 +21,17 @@ class TCPServer(asyncio.Protocol):
     # (host, port, flowinfo, scope_id)
     ipv6_address_host: str
 
-    def __init__(self, session_handler_queue: asyncio.Queue, iface: str) -> None:
+    def __init__(
+        self, session_handler_queue: asyncio.Queue, iface: str, iso20: bool = False
+    ) -> None:
         self._session_handler_queue: asyncio.Queue = session_handler_queue
         # The dynamic TCP port number in the range of (49152-65535)
         self.port: int = get_tcp_port()
         self.iface: str = iface
         self.server: Optional[asyncio.Server] = None
         self.is_tls_enabled: bool = False
+        # TLS for ISO 15118-20: its PKI folder and key share (get_ssl_context)
+        self.iso20 = iso20
 
     async def start_tls(self, ready_event: asyncio.Event):
         """
@@ -75,7 +79,7 @@ class TCPServer(asyncio.Protocol):
         server_type = "TCP"
         self.is_tls_enabled = False
         if tls:
-            ssl_context = get_ssl_context(True)
+            ssl_context = get_ssl_context(True, self.iso20)
             if ssl_context is not None:
                 server_type = "TLS"
                 self.is_tls_enabled = True

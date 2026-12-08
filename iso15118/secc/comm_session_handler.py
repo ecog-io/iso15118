@@ -223,7 +223,15 @@ class CommunicationSessionHandler:
         else:
             logger.info(f"UDP server disabled on {iface}")
 
-        self.tcp_server = TCPServer(self._rcv_queue, iface)
+        # A TLS server presents one certificate chain, chosen before
+        # SupportedAppProtocol: the -20 one when the SECC speaks only -20 (as the
+        # EVCC decides). The protocol list has no order (load_requested_protocols).
+        protocols = self.config.supported_protocols
+        self.tcp_server = TCPServer(
+            self._rcv_queue,
+            iface,
+            all(p.name.startswith("ISO_15118_20") for p in protocols),
+        )
 
         self.list_of_tasks.extend(
             [

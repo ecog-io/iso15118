@@ -40,6 +40,8 @@ from iso15118.shared.messages.iso15118_20.common_messages import (
     AuthorizationSetupRes,
     CertificateInstallationReq,
     CertificateInstallationRes,
+    MeteringConfirmationReq,
+    MeteringConfirmationRes,
     PowerDeliveryReq,
     PowerDeliveryRes,
     ScheduleExchangeReq,
@@ -256,6 +258,12 @@ class EXI:
             raise EXIEncodingError(
                 f"EXIEncodingError for {str(msg_element)}: " f"{exc}"
             ) from exc
+        if not exi_stream:
+            # Some codecs log a grammar they lack and hand back no bytes; an
+            # empty stream is never a valid encoding, so don't send it.
+            raise EXIEncodingError(
+                f"EXIEncodingError for {str(msg_element)}: the codec returned no bytes"
+            )
 
         if shared_settings[SettingKey.MESSAGE_LOG_EXI]:
             logger.debug(f"EXI-encoded message: {exi_stream.hex()}")
@@ -359,6 +367,8 @@ class EXI:
                     "DC_WeldingDetectionRes": DCWeldingDetectionRes,
                     "SessionStopReq": SessionStopReq,
                     "SessionStopRes": SessionStopRes,
+                    "MeteringConfirmationReq": MeteringConfirmationReq,
+                    "MeteringConfirmationRes": MeteringConfirmationRes,
                     # TODO add all the other message types and states
                 }
                 msg_class: Type[V2GMessage] = msg_classes_dict.get(msg_name)

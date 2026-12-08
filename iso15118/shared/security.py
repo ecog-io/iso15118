@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.utils import (
     encode_dss_signature,
 )
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-from cryptography.hazmat.primitives.hashes import SHA256, Hash, HashAlgorithm
+from cryptography.hazmat.primitives.hashes import SHA256, SHA512, Hash, HashAlgorithm
 from cryptography.hazmat.primitives.kdf.concatkdf import ConcatKDFHash
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
@@ -100,7 +100,23 @@ def get_random_bytes(nbytes: int) -> bytes:
     return secrets.token_bytes(nbytes)
 
 
-def get_ssl_context(server_side: bool) -> Optional[SSLContext]:
+def pki_file(path: str, iso20: bool) -> str:
+    """The same file in the ISO 15118-20 PKI (create_certs.sh -v iso-20).
+
+    Without an iso15118_20 folder the -2 file is used, so an EVCC or SECC that
+    has only -2 certificates keeps TLS and Plug & Charge on -20 (the SECC does
+    not fall back to plain TCP, the EVCC does not fall back to EIM).
+    """
+    if not iso20:
+        return path
+    root = os.path.join(str(shared_settings[SettingKey.PKI_PATH]), "iso15118_20")
+    if not os.path.isdir(root):
+        return path
+    folder, name = os.path.split(path)  # <PKI_PATH>/iso15118_2/<certs|...>, name
+    return os.path.join(root, os.path.basename(folder), name)
+
+
+def get_ssl_context(server_side: bool, iso20: bool = False) -> Optional[SSLContext]:
     """
     Creates an SSLContext object for the TCP client or TCP server.
     An SSL context holds various data longer-lived than single SSL
@@ -121,6 +137,10 @@ def get_ssl_context(server_side: bool) -> Optional[SSLContext]:
     Args:
         server_side: Whether this SSLContext object is for the TLS server (True)
                      or TLS client (False)
+        iso20: The session will be ISO 15118-20 (only with ENABLE_TLS_1_3): the
+               certificates come from the iso15118_20 PKI folder and the key share
+               uses secp521r1 ([V2G20-1634]/[V2G20-1637], Table 7) instead of
+               prime256v1.
 
     Returns:
         An SSLContext object
@@ -130,6 +150,7 @@ def get_ssl_context(server_side: bool) -> Optional[SSLContext]:
          as well as read the password.
     """
 
+    iso20 = iso20 and bool(shared_settings[SettingKey.ENABLE_TLS_1_3])
     if shared_settings[SettingKey.ENABLE_TLS_1_3]:
         ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS)
     else:
@@ -143,9 +164,11 @@ def get_ssl_context(server_side: bool) -> Optional[SSLContext]:
     if server_side:
         try:
             ssl_context.load_cert_chain(
-                certfile=CertPath.CPO_CERT_CHAIN_PEM,
-                keyfile=KeyPath.SECC_LEAF_PEM,
-                password=load_priv_key_pass(KeyPasswordPath.SECC_LEAF_KEY_PASSWORD),
+                certfile=pki_file(CertPath.CPO_CERT_CHAIN_PEM, iso20),
+                keyfile=pki_file(KeyPath.SECC_LEAF_PEM, iso20),
+                password=load_priv_key_pass(
+                    pki_file(KeyPasswordPath.SECC_LEAF_KEY_PASSWORD, iso20)
+                ),
             )
         except SSLError:
             logger.exception(
@@ -168,7 +191,9 @@ def get_ssl_context(server_side: bool) -> Optional[SSLContext]:
             # (Table 5 in V2G20 specification)
             # Marc/André - this suggests we will need mutual auth 15118-2 if
             # TLS1.3 is enabled.
-            ssl_context.load_verify_locations(cafile=CertPath.OEM_ROOT_PEM)
+            ssl_context.load_verify_locations(
+                cafile=pki_file(CertPath.OEM_ROOT_PEM, iso20)
+            )
             ssl_context.verify_mode = VerifyMode.CERT_REQUIRED
         else:
             # In ISO 15118-2, we only verify the SECC's certificates
@@ -191,7 +216,7 @@ def get_ssl_context(server_side: bool) -> Optional[SSLContext]:
         # Load the V2G Root CA certificate(s) to validate the SECC's leaf and
         # Sub-CA CPO certificates. The cafile string is the path to a file of
         # concatenated (if several exist) V2G Root CA certificates in PEM format
-        ssl_context.load_verify_locations(cafile=CertPath.V2G_ROOT_PEM)
+        ssl_context.load_verify_locations(cafile=pki_file(CertPath.V2G_ROOT_PEM, iso20))
         ssl_context.check_hostname = False
         ssl_context.verify_mode = VerifyMode.CERT_REQUIRED
         # In 15118-20, the EVCC must support all cipher suites in the spec [V2G20-2459]
@@ -206,9 +231,11 @@ def get_ssl_context(server_side: bool) -> Optional[SSLContext]:
         if shared_settings[SettingKey.ENABLE_TLS_1_3]:
             try:
                 ssl_context.load_cert_chain(
-                    certfile=CertPath.OEM_CERT_CHAIN_PEM,
-                    keyfile=KeyPath.OEM_LEAF_PEM,
-                    password=load_priv_key_pass(KeyPasswordPath.OEM_LEAF_KEY_PASSWORD),
+                    certfile=pki_file(CertPath.OEM_CERT_CHAIN_PEM, iso20),
+                    keyfile=pki_file(KeyPath.OEM_LEAF_PEM, iso20),
+                    password=load_priv_key_pass(
+                        pki_file(KeyPasswordPath.OEM_LEAF_KEY_PASSWORD, iso20)
+                    ),
                 )
             except SSLError:
                 logger.exception(
@@ -225,8 +252,13 @@ def get_ssl_context(server_side: bool) -> Optional[SSLContext]:
                 logger.exception(exc)
                 return None
 
-    # The OpenSSL name for ECDH curve secp256r1 is prime256v1
-    ssl_context.set_ecdh_curve("prime256v1")
+    # The OpenSSL name for ECDH curve secp256r1 is prime256v1. -20 key shares are
+    # secp521r1 or x448 (Table 7), secp521r1 preferred ([V2G20-1637]).
+    ssl_context.set_ecdh_curve("secp521r1" if iso20 else "prime256v1")
+    if shared_settings.get(SettingKey.TLS_KEYLOG):
+        # Test benches only: with these keys anyone can read the session.
+        ssl_context.keylog_filename = str(shared_settings[SettingKey.TLS_KEYLOG])
+        logger.warning(f"TLS session keys are written to {ssl_context.keylog_filename}")
 
     return ssl_context
 
@@ -802,6 +834,9 @@ def create_signature(
     """
     # 1. Step: Reference generation
     reference_list: List[Reference] = []
+    hash_cls, digest_uri, signature_uri, coordinate_len = signature_suite(
+        signature_key.curve
+    )
 
     for id_attr, exi_encoded in elements_to_sign:
         reference = Reference(
@@ -809,10 +844,8 @@ def create_signature(
             transforms=Transforms(
                 transform=[Transform(algorithm="http://www.w3.org/TR/canonical-exi/")]
             ),
-            digest_method=DigestMethod(
-                algorithm="http://www.w3.org/2001/04/xmlenc#sha256"
-            ),
-            digest_value=create_digest(exi_encoded),
+            digest_method=DigestMethod(algorithm=digest_uri),
+            digest_value=create_digest(exi_encoded, hash_cls),
         )
 
         reference_list.append(reference)
@@ -821,29 +854,30 @@ def create_signature(
         canonicalization_method=CanonicalizationMethod(
             algorithm="http://www.w3.org/TR/canonical-exi/"
         ),
-        signature_method=SignatureMethod(
-            algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
-        ),
+        signature_method=SignatureMethod(algorithm=signature_uri),
         reference=reference_list,
     )
 
     # 2. Step: Signature generation
     exi_encoded_signed_info = EXI().to_exi(signed_info, Namespace.XML_DSIG)
     der_encoded_signature_value = signature_key.sign(
-        data=exi_encoded_signed_info, signature_algorithm=ec.ECDSA(SHA256())
+        data=exi_encoded_signed_info, signature_algorithm=ec.ECDSA(hash_cls())
     )
     # The sign method from the cryptography library automatically DER encodes
     # the signature. However, in ISO 15118 DER encoding of the signature
     # is not expected. Thus, in the next lines we extract the r and s points
     # from the DER encoding, which correspond to the coordinates of the signature
     # value on the Elliptic Curve.
-    # Each of these coordinates have a 32 byte length number.
+    # Each of these coordinates is a number of the curve's size (32 bytes for
+    # secp256r1, 66 for secp521r1).
     # The `decode_dss_signature` returns the r and s points as integer
     # https://cryptography.io/en/latest/hazmat/primitives/asymmetric/utils/#cryptography.hazmat.primitives.asymmetric.utils.decode_dss_signature  # noqa
     (ec_r, ec_s) = decode_dss_signature(der_encoded_signature_value)
-    # As the signature value is sent as a full 64 bytes raw value, we need
+    # As the signature value is sent as one raw value (r || s), we need
     # to convert each point to bytes in big endian format and concatenate both
-    raw_signature_value = bytearray(ec_r.to_bytes(32, "big") + ec_s.to_bytes(32, "big"))
+    raw_signature_value = bytearray(
+        ec_r.to_bytes(coordinate_len, "big") + ec_s.to_bytes(coordinate_len, "big")
+    )
     signature = Signature(
         signed_info=signed_info,
         signature_value=SignatureValue(value=raw_signature_value),
@@ -901,10 +935,16 @@ def verify_signature(
     Returns:
         True, if the signature can be successfully verified, False otherwise.
     """
+    pub_key = load_der_x509_certificate(leaf_cert).public_key()
+    if not isinstance(pub_key, EllipticCurvePublicKey):
+        # TODO Add support for ISO 15118-20 Ed448 public keys
+        raise KeyTypeError(f"Unexpected public key type {type(pub_key)}")
+    hash_cls, _, _, coordinate_len = signature_suite(pub_key.curve)
+
     # 1. Step: Digest value check for each reference element
     for id_attr, exi_encoded in elements_to_sign:
         logger.debug(f"Verifying digest for element with ID '{id_attr}'")
-        calculated_digest = create_digest(exi_encoded)
+        calculated_digest = create_digest(exi_encoded, hash_cls)
         message_digests_equal = False
 
         for reference in signature.signed_info.reference:
@@ -930,7 +970,6 @@ def verify_signature(
 
     # 2. Step: Checking signature value
     logger.debug("Verifying signature value for SignedInfo element")
-    pub_key = load_der_x509_certificate(leaf_cert).public_key()
 
     # The signature value element corresponds to the encryption of the EXI encoded
     # and then hashed signed_info element.
@@ -948,24 +987,24 @@ def verify_signature(
     # encode_dss_signature from cryptography, but we need to provide the
     # r and s values of the signature as ints.
     # https://cryptography.io/en/latest/hazmat/primitives/asymmetric/utils/#cryptography.hazmat.primitives.asymmetric.utils.encode_dss_signature  # noqa: E501
-    # The `r` and `s` values are both 32 bytes values that correspond to the
-    # coordinates in the Elliptic curve from where the public and private key
-    # are extracted
+    # The `r` and `s` values are numbers of the curve's size (32 bytes for
+    # secp256r1, 66 for secp521r1) that correspond to the coordinates in the
+    # Elliptic curve from where the public and private key are extracted
 
-    ec_r = int.from_bytes(signature.signature_value.value[:32], "big")
-    ec_s = int.from_bytes(signature.signature_value.value[32:], "big")
-    der_encoded_signature = encode_dss_signature(r=ec_r, s=ec_s)
-
+    value = signature.signature_value.value
+    ec_r = int.from_bytes(value[:coordinate_len], "big")
+    ec_s = int.from_bytes(value[coordinate_len:], "big")
     try:
-        if isinstance(pub_key, EllipticCurvePublicKey):
-            pub_key.verify(
-                signature=der_encoded_signature,
-                data=exi_encoded_signed_info,
-                signature_algorithm=ec.ECDSA(SHA256()),
+        if len(value) != 2 * coordinate_len:
+            raise InvalidSignature(
+                f"SignatureValue is {len(value)} bytes, the curve takes "
+                f"{2 * coordinate_len}"
             )
-        else:
-            # TODO Add support for ISO 15118-20 public key types
-            raise KeyTypeError(f"Unexpected public key type " f"{type(pub_key)}")
+        pub_key.verify(
+            signature=encode_dss_signature(r=ec_r, s=ec_s),
+            data=exi_encoded_signed_info,
+            signature_algorithm=ec.ECDSA(hash_cls()),
+        )
     except InvalidSignature as e:
         pub_key_bytes = pub_key.public_bytes(
             encoding=Encoding.X962, format=PublicFormat.UncompressedPoint
@@ -1005,10 +1044,32 @@ def verify_signature(
     return True
 
 
-def create_digest(exi_encoded_element) -> bytes:
-    digest = Hash(SHA256())
+def create_digest(exi_encoded_element, hash_cls=SHA256) -> bytes:
+    digest = Hash(hash_cls())
     digest.update(exi_encoded_element)
     return digest.finalize()
+
+
+def signature_suite(curve: ec.EllipticCurve) -> Tuple[type, str, str, int]:
+    """(hash class, DigestMethod URI, SignatureMethod URI, r/s length) for a key.
+
+    ISO 15118-2 signs with secp256r1 + SHA-256. ISO 15118-20 signs with
+    secp521r1 + SHA-512 ([V2G20-2674], [V2G20-2673]) and names it in the
+    header as ecdsa-sha512 / xmlenc#sha512 ([V2G20-2473], [V2G20-2475]).
+    """
+    if curve.key_size > 256:
+        return (
+            SHA512,
+            "http://www.w3.org/2001/04/xmlenc#sha512",
+            "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512",
+            (curve.key_size + 7) // 8,
+        )
+    return (
+        SHA256,
+        "http://www.w3.org/2001/04/xmlenc#sha256",
+        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",
+        32,
+    )
 
 
 def encrypt_priv_key(

@@ -227,6 +227,7 @@ The following table provides a few of the available variables:
 | AUTH_MODES        | `EIM,PNC`                                                    | Selected authentication modes for SECC                                                                                                                          |
 | USE_CPO_BACKEND   | `False`                                                      | Indicates if backend integration is available to fetch certificates                                                                                             |
 | ENABLE_TLS_1_3    | `False`                                                      | Enables TLS 1.3 for SECC-EVCC communication.                                                                                                                    |
+| ISO15118_TLS_KEYLOG | unset                                                      | Test benches only: file the TLS session keys are appended to (NSS key log format, for Wireshark). Unset, no keys are written.                                  |
 
 ## License
 

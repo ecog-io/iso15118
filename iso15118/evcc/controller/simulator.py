@@ -9,6 +9,7 @@ import random
 from typing import List, Optional, Tuple, Union
 
 from iso15118.evcc import EVCCConfig
+from iso15118.evcc.control_mode import offered_control_modes
 from iso15118.evcc.controller.interface import ChargeParamsV2, EVControllerInterface
 from iso15118.shared.exceptions import InvalidProtocolError, MACAddressNotFound
 from iso15118.shared.messages.datatypes import (
@@ -188,10 +189,19 @@ class SimEVController(EVControllerInterface):
     ) -> SelectedEnergyService:
         """Overrides EVControllerInterface.select_energy_service_v20()."""
         top_of_list: MatchedService = services[0]
+        # With a controlMode configured, the first parameter set that offers it
+        # (the SECC may offer Scheduled and Dynamic as separate sets); a stable
+        # sort keeps the SECC's order otherwise.
+        wanted = self.config.control_mode
+        parameter_sets = sorted(
+            top_of_list.parameter_sets,
+            key=lambda ps: wanted is not None
+            and wanted not in offered_control_modes(ps),
+        )
         selected_service = SelectedEnergyService(
             service=top_of_list.service,
             is_free=top_of_list.is_free,
-            parameter_set=top_of_list.parameter_sets[0],
+            parameter_set=parameter_sets[0],
         )
         return selected_service
 

@@ -163,36 +163,34 @@ class SDPResponse:
         Also raise Exceptions
         """
 
+        # Raise rather than log and return: a half-built response has no
+        # attributes, and the caller retries SDP only on this error.
         if len(ip_address) != 16:
-            logger.error(
+            raise InvalidSDPResponseError(
                 f"Please provide a valid IPv6 address with 16 bytes. "
                 f"Provided: {len(ip_address)} bytes "
                 f"({ip_address.hex()})"
             )
-            return
 
         if port < MIN_TCP_PORT or port > MAX_TCP_PORT:
-            logger.error(
-                f"The port {port} does not match the mandatory "
-                f"UDP server port 15118."
+            raise InvalidSDPResponseError(
+                f"The port {port} is outside the dynamic port range "
+                f"{MIN_TCP_PORT}-{MAX_TCP_PORT}."
             )
-            return
 
         if security not in Security.options():
-            logger.error(
+            raise InvalidSDPResponseError(
                 f"'{security}' is not a valid value for the "
-                f"field 'security'."
+                f"field 'security'. "
                 f"Allowed: {Security.options()} "
             )
-            return
 
         if transport_protocol not in Transport.options():
-            logger.error(
+            raise InvalidSDPResponseError(
                 f"'{transport_protocol}' is not a valid value for "
-                f"the field 'transport_protocol'."
+                f"the field 'transport_protocol'. "
                 f"Allowed: {Transport.options()} "
             )
-            return
 
         self.ip_address = ip_address
         self.port = port

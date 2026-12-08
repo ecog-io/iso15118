@@ -7,6 +7,7 @@ from pydantic.v1 import BaseModel, Field, validator
 
 from iso15118.shared.messages.enums import (
     UINT_16_MAX,
+    ControlMode,
     EnergyTransferModeEnum,
     Protocol,
     ServiceV20,
@@ -73,6 +74,16 @@ class EVCCConfig(BaseModel):
     charge_loop_cycle: Optional[int] = Field(10, alias="chargeLoopCycle")
     # charge loop cycle delay before next cycle
     charge_loop_delay_time: Optional[int] = Field(0, alias="chargeLoopDelay")
+    # For ISO 15118-20 only. The control mode the EV insists on, "Scheduled" or
+    # "Dynamic": a SECC that does not offer it gets a SessionStopReq. Unset (the
+    # default) takes what the SECC offers, Dynamic first (see control_mode.py).
+    control_mode: Optional[ControlMode] = Field(None, alias="controlMode")
+    # Conformance probe only: send controlMode even when the SECC does not offer it.
+    force_control_mode: bool = Field(False, alias="forceControlMode")
+    # For ISO 15118-20 PnC only. Sign the meter reading the SECC asks the EV to
+    # confirm (MeteringConfirmationReq) with the contract key, without asking
+    # anyone. A test EV only: a real EV asks its driver first. Off by default.
+    confirm_metering: bool = Field(False, alias="confirmMetering")
 
     def load_raw_values(self):
         # conversion of list of strings to enum types.
@@ -98,6 +109,21 @@ class EVCCConfig(BaseModel):
             raise ValueError(
                 "Wrong range for sdp_retry_cycles in config file. " "Should be in [0..]"
             )
+        return value
+
+    @validator("control_mode", pre=True)
+    def check_control_mode(cls, value):
+        # By name, as a config file writes it; "" / null mean unset.
+        if isinstance(value, str):
+            name = value.strip().upper()
+            if name in ("", "NULL", "NONE"):
+                return None
+            if name not in ControlMode.__members__:
+                raise ValueError(
+                    f"Wrong controlMode {value!r} in config file. "
+                    "Should be Scheduled or Dynamic"
+                )
+            return ControlMode[name]
         return value
 
     @validator("max_contract_certs", pre=True, always=True)

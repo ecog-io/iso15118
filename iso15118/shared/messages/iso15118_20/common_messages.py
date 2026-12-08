@@ -1020,6 +1020,11 @@ class DynamicSignedMeterData(BaseModel):
 class SignedMeteringData(BaseModel):
     """See section 8.3.5.3.36 in ISO 15118-20"""
 
+    def __str__(self):
+        # Signed in MeteringConfirmationReq: EXI encoded on its own, under its
+        # XSD name (as PnC_AReqAuthorizationMode)
+        return "SignedMeteringData"
+
     # 'Id' is actually an XML attribute, but JSON (our serialisation method)
     # doesn't have attributes. The EXI codec has to en-/decode accordingly.
     id: str = Field(..., max_length=255, alias="Id")

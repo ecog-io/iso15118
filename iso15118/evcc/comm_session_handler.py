@@ -140,6 +140,9 @@ class EVCCCommunicationSession(V2GCommunicationSession):
         # "Caching" authorization_req. (Required in ISO15118-20)
         # Avoids recomputing the signature, eim, pnc params during authorization loop.
         self.authorization_req_message: Optional[AuthorizationReq] = None
+        # The schedule tuple of the -20 Scheduled PowerDeliveryReq (named again
+        # in a MeteringConfirmationReq)
+        self.selected_schedule_tuple_id: Optional[int] = None
         # The energy mode the EVCC selected (ISO 15118-2)
         self.selected_energy_mode: Optional[EnergyTransferModeEnum] = None
         self.is_tls = False
@@ -417,8 +420,11 @@ class CommunicationSessionHandler:
                 f"Starting {server_type} client, trying to connect to "
                 f"{host.compressed} at port {port} ..."
             )
+            # An EV that speaks only -20 gets its PKI folder and key share.
+            protocols = self.config.supported_protocols
+            iso20 = all(p.name.startswith("ISO_15118_20") for p in protocols)
             self.tcp_client = await TCPClient.create(
-                host, port, self._rcv_queue, is_tls, self.iface
+                host, port, self._rcv_queue, is_tls, self.iface, iso20
             )
             logger.info("TCP client connected")
         except Exception as exc:
@@ -554,9 +560,12 @@ class CommunicationSessionHandler:
                 elif isinstance(notification, ReceiveTimeoutNotification):
                     try:
                         await self.restart_sdp(False)
-                    except SDPFailedError as exc:
-                        logger.exception(exc)
-                        # TODO not sure what else to do here
+                    except SDPFailedError:
+                        logger.debug("SDP cycle exhausted, starting new cycle")
+                        try:
+                            await self.restart_sdp(True)
+                        except SDPFailedError as exc2:
+                            logger.exception(exc2)
                 elif isinstance(notification, StopNotification):
                     await cancel_task(self.comm_session[1])
                     del self.comm_session

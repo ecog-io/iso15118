@@ -10,8 +10,9 @@ import time
 from typing import Any, List, Union, cast
 
 from iso15118.evcc.comm_session_handler import EVCCCommunicationSession
+from iso15118.evcc.control_mode import offered_control_modes, pick_control_mode
 from iso15118.evcc.states.evcc_state import StateEVCC
-from iso15118.shared.exceptions import PrivateKeyReadError
+from iso15118.shared.exceptions import EXIEncodingError, PrivateKeyReadError
 from iso15118.shared.exi_codec import EXI
 from iso15118.shared.messages.app_protocol import (
     SupportedAppProtocolReq,
@@ -23,7 +24,6 @@ from iso15118.shared.messages.enums import (
     ControlMode,
     ISOV20PayloadTypes,
     Namespace,
-    ParameterName,
     ServiceV20,
     SessionStopAction,
 )
@@ -42,11 +42,15 @@ from iso15118.shared.messages.iso15118_20.common_messages import (
     CertificateInstallationReq,
     ChannelSelection,
     ChargingSession,
+    DynamicSignedMeterData,
     EIMAuthReqParams,
     MatchedService,
+    MeteringConfirmationReq,
+    MeteringConfirmationRes,
     PnCAuthReqParams,
     PowerDeliveryReq,
     PowerDeliveryRes,
+    ScheduledSignedMeterData,
     ScheduleExchangeReq,
     ScheduleExchangeRes,
     SelectedService,
@@ -59,6 +63,7 @@ from iso15118.shared.messages.iso15118_20.common_messages import (
     SessionSetupRes,
     SessionStopReq,
     SessionStopRes,
+    SignedMeteringData,
 )
 from iso15118.shared.messages.iso15118_20.common_types import (
     EVSENotification,
@@ -101,10 +106,25 @@ from iso15118.shared.security import (
     get_cert_issuer_serial,
     load_cert_chain,
     load_priv_key,
+    pki_file,
 )
 from iso15118.shared.states import Terminate
 
 logger = logging.getLogger(__name__)
+
+
+def _v20(path: str) -> str:
+    """The same PKI file in the ISO 15118-20 tree (P-521), not the -2 one."""
+    return pki_file(path, True)
+
+
+def _contract_key():
+    """The -20 contract certificate's private key (signs PnC requests)."""
+    return load_priv_key(
+        _v20(KeyPath.CONTRACT_LEAF_PEM),
+        KeyEncoding.PEM,
+        _v20(KeyPasswordPath.CONTRACT_LEAF_KEY_PASSWORD),
+    )
 
 
 # ============================================================================
@@ -190,21 +210,19 @@ class AuthorizationSetup(StateEVCC):
             auth_setup_res.cert_install_service
             and await self.comm_session.ev_controller.is_cert_install_needed()
         ):
-            # TODO: Find a more generic way to search for all available
-            #       V2GRootCA certificates
-            issuer, serial = get_cert_issuer_serial(CertPath.V2G_ROOT_DER)
-
-            oem_prov_cert_chain = load_cert_chain(
-                protocol=self.comm_session.protocol,
-                leaf_path=CertPath.OEM_LEAF_DER,
-                sub_ca2_path=CertPath.OEM_SUB_CA2_DER,
-                sub_ca1_path=CertPath.OEM_SUB_CA1_DER,
-                id="id1",
-            )
-
-            # TODO: Check how a signature in ISO 15118-20 differs from an
-            #       ISO 15118-2 signature
             try:
+                # TODO: Find a more generic way to search for all available
+                #       V2GRootCA certificates
+                issuer, serial = get_cert_issuer_serial(_v20(CertPath.V2G_ROOT_DER))
+
+                oem_prov_cert_chain = load_cert_chain(
+                    protocol=self.comm_session.protocol,
+                    leaf_path=_v20(CertPath.OEM_LEAF_DER),
+                    sub_ca2_path=_v20(CertPath.OEM_SUB_CA2_DER),
+                    sub_ca1_path=_v20(CertPath.OEM_SUB_CA1_DER),
+                    id="id1",
+                )
+
                 signature = create_signature(
                     [
                         (
@@ -215,9 +233,9 @@ class AuthorizationSetup(StateEVCC):
                         )
                     ],
                     load_priv_key(
-                        KeyPath.OEM_LEAF_PEM,
+                        _v20(KeyPath.OEM_LEAF_PEM),
                         KeyEncoding.PEM,
-                        KeyPasswordPath.OEM_LEAF_KEY_PASSWORD,
+                        _v20(KeyPasswordPath.OEM_LEAF_KEY_PASSWORD),
                     ),
                 )
 
@@ -246,11 +264,11 @@ class AuthorizationSetup(StateEVCC):
                     Namespace.ISO_V20_COMMON_MSG,
                 )
                 return
-            except PrivateKeyReadError as exc:
+            except (PrivateKeyReadError, OSError) as exc:
+                # OSError: no -20 OEM provisioning certificate files on this EV
                 logger.warning(
-                    "PrivateKeyReadError occurred while trying to create "
-                    "signature for CertificateInstallationReq. Falling back to sending "
-                    f"AuthorizationReq instead.\n{exc}"
+                    "Could not create the signature for CertificateInstallationReq. "
+                    f"Falling back to sending AuthorizationReq instead.\n{exc}"
                 )
 
         eim_params, pnc_params = None, None
@@ -258,38 +276,32 @@ class AuthorizationSetup(StateEVCC):
             # TODO: Check if several contract certificates are in place and
             #      if the SECC sent a list of supported providers to pre-
             #      select the contract certificate(s) that work at this SECC
-            pnc_params = PnCAuthReqParams(
-                gen_challenge=auth_setup_res.pnc_as_res.gen_challenge,
-                contract_cert_chain=load_cert_chain(
-                    protocol=self.comm_session.protocol,
-                    leaf_path=CertPath.CONTRACT_LEAF_DER,
-                    sub_ca2_path=CertPath.MO_SUB_CA2_DER,
-                    sub_ca1_path=CertPath.MO_SUB_CA1_DER,
-                ),
-                id="id1",
-            )
-
-            # TODO: Need a signature for ISO 15118-20, not ISO 15118-2
-            pnc_params_tuple = (
-                pnc_params.id,
-                EXI().to_exi(pnc_params, Namespace.ISO_V20_COMMON_MSG),
-            )
-            elements_to_sign = [pnc_params_tuple]
             try:
-                # The private key to be used for the signature
-                signature_key = load_priv_key(
-                    KeyPath.CONTRACT_LEAF_PEM,
-                    KeyEncoding.PEM,
-                    KeyPasswordPath.CONTRACT_LEAF_KEY_PASSWORD,
+                pnc_params = PnCAuthReqParams(
+                    gen_challenge=auth_setup_res.pnc_as_res.gen_challenge,
+                    contract_cert_chain=load_cert_chain(
+                        protocol=self.comm_session.protocol,
+                        leaf_path=_v20(CertPath.CONTRACT_LEAF_DER),
+                        sub_ca2_path=_v20(CertPath.MO_SUB_CA2_DER),
+                        sub_ca1_path=_v20(CertPath.MO_SUB_CA1_DER),
+                    ),
+                    id="id1",
                 )
-                signature = create_signature(elements_to_sign, signature_key)
-            except PrivateKeyReadError as exc:
+                elements_to_sign = [
+                    (
+                        pnc_params.id,
+                        EXI().to_exi(pnc_params, Namespace.ISO_V20_COMMON_MSG),
+                    )
+                ]
+                signature = create_signature(elements_to_sign, _contract_key())
+            except (PrivateKeyReadError, OSError) as exc:
+                # OSError: no -20 contract certificate files on this EV
                 logger.warning(
-                    "PrivateKeyReadError occurred while trying to create "
-                    "signature for PnC_AReqAuthorizationMode. Falling back to EIM "
-                    f"identification mode.\n{exc}"
+                    "Could not create the signature for PnC_AReqAuthorizationMode. "
+                    f"Falling back to EIM identification mode.\n{exc}"
                 )
                 pnc_params = None
+                signature = None
                 eim_params = EIMAuthReqParams()
         else:
             eim_params = EIMAuthReqParams()
@@ -659,13 +671,22 @@ class ServiceDetail(StateEVCC):
         control_mode_set = False
         if self.comm_session.selected_energy_service:
             parameter_set = self.comm_session.selected_energy_service.parameter_set
-            for param in parameter_set.parameters:
-                if param.name == ParameterName.CONTROL_MODE:
-                    self.comm_session.control_mode = ControlMode(param.int_value)
-                    logger.info(
-                        f"Selected Control Mode: {self.comm_session.control_mode}"
-                    )
-                    control_mode_set = True
+            offered = offered_control_modes(parameter_set)
+            wanted = self.comm_session.config.control_mode
+            mode = pick_control_mode(
+                offered,
+                wanted,
+                getattr(self.comm_session.config, "force_control_mode", False),
+            )
+            if mode is not None:
+                self.comm_session.control_mode = mode
+                logger.info(f"Selected Control Mode: {mode.name}")
+                control_mode_set = True
+            elif offered:
+                logger.warning(
+                    f"EV config controlMode {wanted.name} is not offered by the SECC "
+                    f"(offered: {[m.name for m in offered]}) - ending the session"
+                )
         return control_mode_set
 
     def store_parameter_sets(self, service_detail_res: ServiceDetailRes):
@@ -1146,7 +1167,10 @@ class SessionStop(StateEVCC):
         if not msg:
             return
 
-        session_stop_reason = self.comm_session.charging_session_stop_v20.lower()
+        # Unset when the EV stopped before PowerDelivery (e.g. its control mode
+        # was not offered): that stop is a termination.
+        stop = self.comm_session.charging_session_stop_v20 or ChargingSession.TERMINATE
+        session_stop_reason = stop.lower()
         if session_stop_reason == "pause":
             session_stop_action = SessionStopAction.PAUSE
         else:
@@ -1579,6 +1603,11 @@ class DCPreCharge(StateEVCC):
         if not ev_power_profile:
             ev_processing = Processing.ONGOING
             self.comm_session.ev_processing = Processing.ONGOING
+        elif ev_power_profile.scheduled_profile:
+            # SignedMeteringData (MeteringConfirmationReq) names this tuple
+            self.comm_session.selected_schedule_tuple_id = (
+                ev_power_profile.scheduled_profile.selected_schedule_tuple_id
+            )
 
         # Information from EV to show if charging or discharging is planned
         bpt_channel_selection = None
@@ -1652,7 +1681,25 @@ class DCChargeLoop(StateEVCC):
         # if charge_loop_res.evse_power_limit_achieved:
         #     self.stop_v20_charging(False)
 
-        if charge_loop_res.evse_status:
+        if (
+            charge_loop_res.evse_status
+            and charge_loop_res.evse_status.evse_notification
+            == EVSENotification.METERING_CONFIRMATION
+        ):
+            # [V2G20-1083]/[V2G20-1084]: confirm the meter reading on payload
+            # type MeteringConfirmation, then go on with the charge loop.
+            request = await metering_confirmation_req(self.comm_session, msg)
+            if request:
+                self.create_next_message(
+                    MeteringConfirmation,
+                    request,
+                    Timeouts.METERING_CONFIRMATION_REQ,
+                    Namespace.ISO_V20_COMMON_MSG,
+                    ISOV20PayloadTypes.METERING_CONFIRMATION,
+                )
+                return
+            await self.next_charge_loop_req()
+        elif charge_loop_res.evse_status:
             renegotiation = False
             evse_notification = charge_loop_res.evse_status.evse_notification
             if evse_notification not in [
@@ -1670,26 +1717,31 @@ class DCChargeLoop(StateEVCC):
                 next_state=PowerDelivery, renegotiate_requested=renegotiation
             )
 
-        elif await self.comm_session.ev_controller.continue_charging():
-            try:
-                delay: int = (
-                    await self.comm_session.ev_controller.charge_loop_delay()
-                )  # noqa
-                logger.info(f"Next ChargeLoop Req in {delay} seconds")
-                await asyncio.sleep(delay)
-            except Exception as e:
-                logger.info(f"No delay for the next ChargeLoop Req. Reason {e}")
-            current_demand_req = await self.build_current_demand_data()
-
-            self.create_next_message(
-                None,
-                current_demand_req,
-                Timeouts.DC_CHARGE_LOOP_REQ,
-                Namespace.ISO_V20_DC,
-                ISOV20PayloadTypes.DC_MAINSTREAM,
-            )
         else:
+            await self.next_charge_loop_req()
+
+    async def next_charge_loop_req(self, next_state=None):
+        """The next DC_ChargeLoopReq, or PowerDelivery(Stop) when the EV is done."""
+        if not await self.comm_session.ev_controller.continue_charging():
             self.stop_v20_charging(next_state=PowerDelivery)
+            return
+        try:
+            delay: int = (
+                await self.comm_session.ev_controller.charge_loop_delay()
+            )  # noqa
+            logger.info(f"Next ChargeLoop Req in {delay} seconds")
+            await asyncio.sleep(delay)
+        except Exception as e:
+            logger.info(f"No delay for the next ChargeLoop Req. Reason {e}")
+        current_demand_req = await self.build_current_demand_data()
+
+        self.create_next_message(
+            next_state,
+            current_demand_req,
+            Timeouts.DC_CHARGE_LOOP_REQ,
+            Namespace.ISO_V20_DC,
+            ISOV20PayloadTypes.DC_MAINSTREAM,
+        )
 
     async def build_current_demand_data(self):
         scheduled_params, dynamic_params = None, None
@@ -1727,6 +1779,92 @@ class DCChargeLoop(StateEVCC):
             meter_info_requested=False,
         )
         return dc_charge_loop_req
+
+
+async def metering_confirmation_req(
+    comm_session: EVCCCommunicationSession, charge_loop_res: Any
+) -> Union[MeteringConfirmationReq, None]:
+    """MeteringConfirmationReq for the SECC's meter reading, None if it can't be.
+
+    Only with PnC ([V2G20-2704]): SignedMeteringData is signed with the
+    contract certificate's key. The SECC has to send MeterInfo with the
+    request for it ([V2G20-1083]). Only with confirmMetering set in the config.
+    """
+    if not comm_session.config.confirm_metering:
+        logger.info(
+            "SECC asks for MeteringConfirmation, confirmMetering is off "
+            "- not confirmed, the charge loop goes on"
+        )
+        return None
+    auth_req = comm_session.authorization_req_message
+    if not (auth_req and auth_req.pnc_params) or not charge_loop_res.meter_info:
+        logger.warning(
+            "SECC asks for MeteringConfirmation without PnC or without MeterInfo "
+            "- not confirmed, the charge loop goes on"
+        )
+        return None
+    scheduled, dynamic = None, DynamicSignedMeterData()
+    if comm_session.control_mode == ControlMode.SCHEDULED:
+        if comm_session.selected_schedule_tuple_id is None:
+            logger.warning("MeteringConfirmation: no schedule tuple selected yet")
+            return None
+        scheduled = ScheduledSignedMeterData(
+            selected_schedule_tuple_id=comm_session.selected_schedule_tuple_id
+        )
+        dynamic = None
+    signed_data = SignedMeteringData(
+        id="id1",
+        session_id=comm_session.session_id,
+        meter_info=charge_loop_res.meter_info,
+        receipt=charge_loop_res.receipt,
+        scheduled_smart_meter_data=scheduled,
+        dynamic_smart_meter_data=dynamic,
+    )
+    try:
+        signature = create_signature(
+            [("id1", EXI().to_exi(signed_data, Namespace.ISO_V20_COMMON_MSG))],
+            _contract_key(),
+        )
+    except (PrivateKeyReadError, OSError, EXIEncodingError) as exc:
+        # EXIEncodingError: a codec without SignedMeteringData (rexi 1.0.3)
+        logger.warning(f"MeteringConfirmationReq not signed, not sent: {exc}")
+        return None
+    return MeteringConfirmationReq(
+        header=MessageHeader(
+            session_id=comm_session.session_id,
+            timestamp=time.time(),
+            signature=signature,
+        ),
+        signed_metering_data=signed_data,
+    )
+
+
+class MeteringConfirmation(DCChargeLoop):
+    """
+    The ISO 15118-20 state in which the EVCC processes a
+    MeteringConfirmationRes, then goes on with the DC charge loop.
+    """
+
+    def __init__(self, comm_session: EVCCCommunicationSession):
+        StateEVCC.__init__(self, comm_session, Timeouts.METERING_CONFIRMATION_REQ)
+
+    async def process_message(
+        self,
+        message: Union[
+            SupportedAppProtocolReq,
+            SupportedAppProtocolRes,
+            V2GMessageV2,
+            V2GMessageV20,
+            V2GMessageDINSPEC,
+        ],
+        message_exi: bytes = None,
+    ):
+        msg = self.check_msg_v20(message, MeteringConfirmationRes)
+        if not msg:
+            return
+        res = cast(MeteringConfirmationRes, msg)
+        logger.info(f"MeteringConfirmationRes: {res.response_code}")
+        await self.next_charge_loop_req(next_state=DCChargeLoop)
 
 
 class DCWeldingDetection(StateEVCC):
