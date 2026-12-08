@@ -203,6 +203,10 @@ jobs:
               finding that is fixed, run
               `${{ runner.temp }}/resolve-finding <PR NUMBER> <its comment id>`
               (the id from that gh api output) to resolve its thread.
+            - If any finding is open when you post the top-level comment (new, or
+              earlier and still open), put this line just above the Reviewed at line,
+              exactly as written and untouched by the skills:
+              - [ ] 🛠 Fix the open findings in this PR <!-- ai-fix -->
             - If you find nothing, post exactly: No findings.
 
             Note: the PR branch is already checked out in the working directory.
