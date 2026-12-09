@@ -885,7 +885,9 @@ class SimEVSEController(EVSEControllerInterface):
         is_precharge: bool = False,
         is_session_bpt: bool = False,
     ):
-        pass
+        # A simulated EVSE reaches the precharge target at once.
+        if is_precharge and ev_target_voltage is not None:
+            self.evse_data_context.present_voltage = ev_target_voltage
 
     async def is_evse_current_limit_achieved(self) -> bool:
         return False
