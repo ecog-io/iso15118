@@ -225,8 +225,9 @@ def get_ssl_context(server_side: bool) -> Optional[SSLContext]:
                 logger.exception(exc)
                 return None
 
-    # The OpenSSL name for ECDH curve secp256r1 is prime256v1
-    ssl_context.set_ecdh_curve("prime256v1")
+    # Do not pin the ECDH curve: OpenSSL's default groups include secp256r1
+    # (ISO 15118-2) as well as secp521r1 and x448, which ISO 15118-20 TLS 1.3
+    # needs for its key exchange and certificates.
 
     return ssl_context
 
